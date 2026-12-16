@@ -2,37 +2,89 @@ $ErrorActionPreference = "SilentlyContinue"
 $Host.UI.RawUI.WindowTitle = "made with love by vrtualcuts"
 
 function Get-Signature {
-
     [CmdletBinding()]
-     param (
-        [string[]]$FilePath
+    param (
+        [Parameter(Mandatory)]
+        [string]$FilePath
     )
 
-    $Existence = Test-Path -PathType "Leaf" -Path $FilePath
-    $Authenticode = (Get-AuthenticodeSignature -FilePath $FilePath -ErrorAction SilentlyContinue).Status
-    $Signature = "Invalid Signature (UnknownError)"
-
-    if ($Existence) {
-        if ($Authenticode -eq "Valid") {
-            $Signature = "Valid Signature"
-        }
-        elseif ($Authenticode -eq "NotSigned") {
-            $Signature = "Invalid Signature (NotSigned)"
-        }
-        elseif ($Authenticode -eq "HashMismatch") {
-            $Signature = "Invalid Signature (HashMismatch)"
-        }
-        elseif ($Authenticode -eq "NotTrusted") {
-            $Signature = "Invalid Signature (NotTrusted)"
-        }
-        elseif ($Authenticode -eq "UnknownError") {
-            $Signature = "Invalid Signature (UnknownError)"
-        }
-        return $Signature
-    } else {
-        $Signature = "File Was Not Found"
-        return $Signature
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        return "File Was Not Found"
     }
+
+    try {
+        $status = (Get-AuthenticodeSignature -LiteralPath $FilePath -ErrorAction Stop).Status
+        switch ($status) {
+            "Valid"      { return "Valid Signature" }
+            "NotSigned"  { return "Invalid Signature (NotSigned)" }
+            "HashMismatch" { return "Invalid Signature (HashMismatch)" }
+            "NotTrusted" { return "Invalid Signature (NotTrusted)" }
+            default      { return "Invalid Signature ($status)" }
+        }
+    }
+    catch {
+        return "Invalid Signature (UnknownError)"
+    }
+}
+
+function Get-BamVolumeMap {
+    $volumeMap = @{}
+
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+        if (-not $drive.IsReady) {
+            continue
+        }
+
+        $driveRoot = $drive.RootDirectory.FullName
+        $output = & "$env:SystemRoot\System32\querydosdevice.exe" $driveRoot.Substring(0, 2) 2>$null
+        if ($LASTEXITCODE -eq 0 -and $output) {
+            $device = ($output | Select-Object -First 1).Trim()
+            if ($device -match '^\\Device\\HarddiskVolume\d+$') {
+                $volumeMap[$device] = $driveRoot.TrimEnd('\')
+            }
+        }
+    }
+
+    return $volumeMap
+}
+
+function Convert-BamPath {
+    param(
+        [Parameter(Mandatory)]
+        [string]$BamPath,
+
+        [Parameter(Mandatory)]
+        [hashtable]$VolumeMap
+    )
+
+    $value = $BamPath.Trim()
+    if ($value.StartsWith("\??\", [StringComparison]::OrdinalIgnoreCase)) {
+        $value = $value.Substring(4)
+    }
+
+    if ($value.StartsWith("\Device\", [StringComparison]::OrdinalIgnoreCase)) {
+        foreach ($device in $VolumeMap.Keys) {
+            if ($value.StartsWith($device, [StringComparison]::OrdinalIgnoreCase)) {
+                $suffix = $value.Substring($device.Length)
+                return [System.IO.Path]::GetFullPath(
+                    ($VolumeMap[$device].TrimEnd('\') + $suffix)
+                )
+            }
+        }
+
+        return $null
+    }
+
+    if ([System.IO.Path]::IsPathRooted($value)) {
+        try {
+            return [System.IO.Path]::GetFullPath($value)
+        }
+        catch {
+            return $null
+        }
+    }
+
+    return $null
 }
 
 Clear-Host
@@ -72,55 +124,96 @@ $rpath = @("HKLM:\SYSTEM\CurrentControlSet\Services\bam\","HKLM:\SYSTEM\CurrentC
 $UserTime = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation").TimeZoneKeyName
 $UserBias = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation").ActiveTimeBias
 $UserDay = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation").DaylightBias
+$Bias = $UserBias / 60
+$Day = $UserDay / 60
 
-$Bam = Foreach ($Sid in $Users){$u++
-            
-        foreach($rp in $rpath){
-           $BamItems = Get-Item -Path "$($rp)UserSettings\$Sid" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Property
-           Write-Host -ForegroundColor Red "Extracting " -NoNewLine
-           Write-Host -ForegroundColor Blue "$($rp)UserSettings\$SID"
-           $bi = 0 
+$VolumeMap = Get-BamVolumeMap
+$SignatureCache = @{}
+$SeenEntries = [System.Collections.Generic.HashSet[string]]::new(
+    [System.StringComparer]::OrdinalIgnoreCase
+)
 
-            Try{
-            $objSID = New-Object System.Security.Principal.SecurityIdentifier($Sid)
-            $User = $objSID.Translate( [System.Security.Principal.NTAccount]) 
-            $User = $User.Value
+$Bam = foreach ($Sid in $Users) {
+    $User = ""
+    try {
+        $objSID = [System.Security.Principal.SecurityIdentifier]::new($Sid)
+        $User = $objSID.Translate([System.Security.Principal.NTAccount]).Value
+    }
+    catch {
+        $User = ""
+    }
+
+    foreach ($rp in $rpath) {
+        $UserSettingsPath = Join-Path -Path $rp -ChildPath "UserSettings\$Sid"
+        $BamItems = Get-Item -LiteralPath $UserSettingsPath -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Property
+
+        if (-not $BamItems) {
+            continue
+        }
+
+        Write-Host -ForegroundColor Red "Extracting " -NoNewLine
+        Write-Host -ForegroundColor Blue $UserSettingsPath
+
+        foreach ($Item in $BamItems) {
+            if ([string]::IsNullOrWhiteSpace($Item)) {
+                continue
             }
-            Catch{$User=""}
-            $i=0
-            ForEach ($Item in $BamItems){$i++
-		    $Key = Get-ItemProperty -Path "$($rp)UserSettings\$Sid" -ErrorAction SilentlyContinue| Select-Object -ExpandProperty $Item
-	
-            If($key.length -eq 24){
-                $Hex=[System.BitConverter]::ToString($key[7..0]) -replace "-",""
-                $TimeLocal = Get-Date ([DateTime]::FromFileTime([Convert]::ToInt64($Hex, 16))) -Format "yyyy-MM-dd HH:mm:ss"
-			    $TimeUTC = Get-Date ([DateTime]::FromFileTimeUtc([Convert]::ToInt64($Hex, 16))) -Format "yyyy-MM-dd HH:mm:ss"
-			    $Bias = -([convert]::ToInt32([Convert]::ToString($UserBias,2),2))
-			    $Day = -([convert]::ToInt32([Convert]::ToString($UserDay,2),2)) 
-			    $Biasd = $Bias/60
-			    $Dayd = $Day/60
-			    $TImeUser = (Get-Date ([DateTime]::FromFileTimeUtc([Convert]::ToInt64($Hex, 16))).addminutes($Bias) -Format "yyyy-MM-dd HH:mm:ss") 
-			    $d = if((((split-path -path $item) | ConvertFrom-String -Delimiter "\\").P3)-match '\d{1}')
-			    {((split-path -path $item).Remove(23)).trimstart("\Device\HarddiskVolume")} else {$d = ""}
-			    $f = if((((split-path -path $item) | ConvertFrom-String -Delimiter "\\").P3)-match '\d{1}')
-			    {Split-path -leaf ($item).TrimStart()} else {$item}	
-			    $cp = if((((split-path -path $item) | ConvertFrom-String -Delimiter "\\").P3)-match '\d{1}')
-			    {($item).Remove(1,23)} else {$cp = ""}
-			    $path = if((((split-path -path $item) | ConvertFrom-String -Delimiter "\\").P3)-match '\d{1}')
-			    {Join-Path -Path "C:" -ChildPath $cp} else {$path = ""}			
-			    $sig = if((((split-path -path $item) | ConvertFrom-String -Delimiter "\\").P3)-match '\d{1}')
-			    {Get-Signature -FilePath $path} else {$sig = ""}				
-                [PSCustomObject]@{
-                            'Examiner Time' = $TimeLocal
-						    'Last Execution Time (UTC)'= $TimeUTC
-						    'Last Execution User Time' = $TimeUser
-						     Application = 	$f
-						     Path =  		$path
-                             Signature =          $Sig
-						     User =         $User
-						     SID =          $Sid
-                             Regpath =        $rp
-                             }}}}}
+
+            $Key = Get-ItemProperty -LiteralPath $UserSettingsPath -ErrorAction SilentlyContinue |
+                Select-Object -ExpandProperty $Item
+
+            if ($null -eq $Key -or $Key.Length -ne 24) {
+                continue
+            }
+
+            $Hex = [System.BitConverter]::ToString($Key[7..0]) -replace "-", ""
+            try {
+                $FileTime = [Convert]::ToInt64($Hex, 16)
+                $ExecutionUtc = [DateTime]::FromFileTimeUtc($FileTime)
+                $ExecutionLocal = [DateTime]::FromFileTime($FileTime)
+            }
+            catch {
+                continue
+            }
+
+            $path = Convert-BamPath -BamPath $Item -VolumeMap $VolumeMap
+            if ([string]::IsNullOrWhiteSpace($path)) {
+                continue
+            }
+
+            $duplicateKey = "$Sid|$ExecutionUtc|$path"
+            if (-not $SeenEntries.Add($duplicateKey)) {
+                continue
+            }
+
+            $application = [System.IO.Path]::GetFileName($path)
+            if ([string]::IsNullOrWhiteSpace($application)) {
+                $application = $Item
+            }
+
+            if ($SignatureCache.ContainsKey($path)) {
+                $sig = $SignatureCache[$path]
+            }
+            else {
+                $sig = Get-Signature -FilePath $path
+                $SignatureCache[$path] = $sig
+            }
+
+            [PSCustomObject]@{
+                'Examiner Time' = $ExecutionLocal.ToString("yyyy-MM-dd HH:mm:ss")
+                'Last Execution Time (UTC)' = $ExecutionUtc.ToString("yyyy-MM-dd HH:mm:ss")
+                'Last Execution User Time' = $ExecutionUtc.AddMinutes(-$UserBias).ToString("yyyy-MM-dd HH:mm:ss")
+                Application = $application
+                Path = $path
+                Signature = $sig
+                User = $User
+                SID = $Sid
+                Regpath = $rp
+            }
+        }
+    }
+}
 
 $Bam | Out-GridView -PassThru -Title "BAM key entries $($Bam.count)  - User TimeZone: ($UserTime) -> ActiveBias: ( $Bias) - DayLightTime: ($Day)"
 
